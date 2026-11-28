@@ -1,11 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 
-// ============================================================
-//  CẤU HÌNH
-// ============================================================
 const GEMINI_API_KEY = Deno.env.get('GEMINI_API_KEY') ?? ''
-// Thử lần lượt từng model; đổi tên ở đây nếu tài khoản của bạn dùng model khác
 const GEMINI_MODELS = ['gemini-3.6-flash', 'gemini-3.5-flash-lite']
 
 const CORS_HEADERS = {
@@ -17,11 +13,9 @@ const CORS_HEADERS = {
 const MEALS = ['breakfast', 'lunch', 'dinner'] as const
 type Meal = typeof MEALS[number]
 
-// Tỉ lệ calo mỗi bữa trong ngày
 const MEAL_SHARE: Record<Meal, number> = { breakfast: 0.25, lunch: 0.4, dinner: 0.35 }
 const MEAL_LABEL: Record<Meal, string> = { breakfast: '🌅 Sáng', lunch: '☀️ Trưa', dinner: '🌙 Tối' }
 
-// Danh mục món (khớp với cột foods.category do script import tạo ra)
 const MEAL_CATEGORIES: Record<Meal, string[]> = {
   breakfast: ['Bữa sáng'],
   lunch: ['Món chính', 'Món súp / Lẩu', 'Món Salad'],
@@ -35,12 +29,12 @@ const RELAXED_CATEGORIES: Record<Meal, string[]> = {
 
 const CANDIDATE_PAGE = 150
 
-// ============================================================
-//  TÍNH CALO (giữ giống src/utils/nutrition.js trong app)
-// ============================================================
+const MAX_BODY_BYTES = 20_000       // yêu cầu lớn hơn mức này bị từ chối ngay, trước khi đọc nội dung
+const GEMINI_TIMEOUT_MS = 20_000    // mỗi lần gọi Gemini chờ tối đa 20 giây
+const GEMINI_MAX_ATTEMPTS = 3       // tổng số lần gọi Gemini cho một tin nhắn (kể cả thử lại và đổi model)
+
 const ACTIVITY: Record<string, number> = { it: 1.2, vua: 1.55, nhieu: 1.725 }
 
-// Tuổi: ưu tiên tính từ năm sinh (profiles.birth_year), hồ sơ cũ thì dùng cột age
 function ageOf(p: any): number | null {
   const by = Number(p?.birth_year)
   if (Number.isInteger(by) && by >= 1900) return Math.max(0, new Date().getFullYear() - by)
@@ -49,7 +43,6 @@ function ageOf(p: any): number | null {
 }
 
 function calcCalories(p: any, settings?: any): number {
-  // Người dùng tự đặt mục tiêu calo trong màn Cài đặt (bảng user_settings), hợp lệ trong 1200-5000
   const custom = Number(settings?.calorie_target)
   if (Number.isFinite(custom) && custom >= 1200 && custom <= 5000) return Math.round(custom)
 
@@ -63,10 +56,6 @@ function calcCalories(p: any, settings?: any): number {
   return Math.max(1200, Math.round(kcal)) // không bao giờ gợi ý dưới 1200 kcal/ngày
 }
 
-// ============================================================
-//  DỊ ỨNG & BỆNH LÝ -> BỘ LỌC TRONG DATABASE
-//  (Onboarding lưu nhãn tiếng Việt, còn nguyên liệu trong DB là tiếng Anh)
-// ============================================================
 const ALLERGY_RULES: { keys: string[]; words: string[] }[] = [
   {
     keys: ['hải sản', 'tôm', 'cua'],
@@ -94,8 +83,6 @@ const MEDICAL_RULES: { keys: string[]; words?: string[]; maxCarbs?: number; maxF
   { keys: ['huyết áp'], words: ['soy sauce', 'bouillon', 'bacon', 'sausage', 'salami', 'pickle'] },
 ]
 
-// Cột foods.is_vegan được tạo bằng một danh sách từ khóa chưa đầy đủ (bỏ sót cá ngừ, cua, mực...),
-// nên với người ăn chay ta lọc thêm các nguyên liệu động vật còn thiếu.
 const VEGAN_EXTRA_WORDS = [
   'tuna', 'crab', 'lobster', 'squid', 'calamari', 'anchov', 'sardine', 'mackerel', 'clam', 'oyster',
   'mussel', 'scallop', 'prawn', 'lard', 'veal', 'duck', 'venison', 'whey', 'tallow',
@@ -129,18 +116,13 @@ function buildProfileFilters(profile: any) {
   return { words: [...words], maxCarbs, maxFat }
 }
 
-// ============================================================
-//  TIỆN ÍCH
-// ============================================================
 const jsonResponse = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: CORS_HEADERS })
 
-// Ngày hiện tại theo giờ Việt Nam (UTC+7), dùng khi app không gửi `date`
 function vnToday(): string {
   return new Date(Date.now() + 7 * 3600 * 1000).toISOString().slice(0, 10)
 }
 
-// Chỉ nhận từ khóa tiếng Anh ngắn, an toàn (chặn nội dung lạ do AI trả về)
 function cleanWords(arr: unknown): string[] {
   if (!Array.isArray(arr)) return []
   return [...new Set(
@@ -159,12 +141,10 @@ function foodText(f: any): string {
 }
 
 function foodName(f: any): string | null {
+  if (f?.name_vi) return f.name_vi
   return f?.name || f?.Name || f?.RecipeName || null
 }
 
-// ============================================================
-//  CHỌN MÓN TỪ BẢNG foods
-// ============================================================
 function chooseFood(list: any[], includeWords: string[]) {
   const shuffled = [...list].sort(() => Math.random() - 0.5)
   if (includeWords.length === 0) return shuffled[0]
@@ -190,7 +170,6 @@ async function pickFood(
     usedIds: Set<number>
   },
 ) {
-  // Thử từ chặt đến lỏng; KHÔNG BAO GIỜ nới lỏng điều kiện ăn chay / dị ứng
   const steps = [
     { cats: MEAL_CATEGORIES[meal], lo: 0.6, hi: 1.25 },
     { cats: MEAL_CATEGORIES[meal], lo: 0.4, hi: 1.6 },
@@ -203,6 +182,7 @@ async function pickFood(
 
     const apply = (q: any) => {
       q = q.gte('calories', minCal).lte('calories', maxCal).in('category', step.cats)
+      q = q.eq('is_active', true) // món bị admin ẩn thì không bao giờ được gợi ý
       if (ctx.vegan) q = q.eq('is_vegan', true)
       if (ctx.maxCarbs !== undefined) q = q.lte('carbs', ctx.maxCarbs)
       if (ctx.maxFat !== undefined) q = q.lte('fat', ctx.maxFat)
@@ -212,7 +192,6 @@ async function pickFood(
     const { count } = await apply(sb.from('foods').select('id', { count: 'exact', head: true }))
     if (!count) continue
 
-    // Lấy một "cửa sổ" ngẫu nhiên để mỗi lần đổi món ra kết quả khác nhau
     for (let attempt = 0; attempt < 2; attempt++) {
       const offset = Math.floor(Math.random() * Math.max(1, count - CANDIDATE_PAGE + 1))
       const { data, error } = await apply(sb.from('foods').select('*')).range(offset, offset + CANDIDATE_PAGE - 1)
@@ -228,28 +207,39 @@ async function pickFood(
   return null
 }
 
-// ============================================================
-//  GỌI GEMINI
-// ============================================================
 async function callGemini(prompt: string): Promise<any> {
   let lastError = ''
+  let attempts = 0
+  outer:
   for (const model of GEMINI_MODELS) {
-    const maxRetries = 2
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      const delayMs = attempt === 0 ? 0 : Math.min(8000, 1500 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 500)
+    for (let attempt = 0; attempt <= 1; attempt++) {   // tối đa 2 lần mỗi model
+      if (attempts >= GEMINI_MAX_ATTEMPTS) break outer
+      attempts++
+      const delayMs = attempt === 0 ? 0 : 1500 + Math.floor(Math.random() * 500)
       if (delayMs > 0) await new Promise((res) => setTimeout(res, delayMs))
 
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: { responseMimeType: 'application/json', maxOutputTokens: 1200 },
-          }),
-        },
-      )
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS)
+      let res: Response
+      try {
+        res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: prompt }] }],
+              generationConfig: { responseMimeType: 'application/json', maxOutputTokens: 1200 },
+            }),
+            signal: controller.signal,
+          },
+        )
+      } catch (err) {
+        lastError = (err as Error)?.name === 'AbortError' ? 'Gemini phản hồi quá lâu' : String((err as Error)?.message ?? err)
+        continue            // hết giờ / lỗi mạng: thử lại (nếu còn lượt)
+      } finally {
+        clearTimeout(timer)
+      }
 
       if (res.ok) {
         const json = await res.json()
@@ -258,13 +248,28 @@ async function callGemini(prompt: string): Promise<any> {
         return parseAiJson(text)
       }
       lastError = await res.text()
-      // Chỉ thử lại với lỗi tạm thời (429, 408, 5xx)
       if (res.status !== 429 && res.status !== 408 && res.status < 500) {
         throw new Error(`Lỗi kết nối Gemini: ${lastError}`)
       }
     }
   }
   throw new Error(`Lỗi AI: ${lastError}`)
+}
+
+async function aiRateLimitMessage(sb: any): Promise<string | null> {
+  const rules: [string, string][] = [
+    ['ai_chat_day', 'Bạn đã dùng hết lượt trò chuyện với trợ lý hôm nay. Hãy quay lại vào ngày mai nhé!'],
+    ['ai_chat_min', 'Bạn đang nhắn hơi nhanh. Vui lòng đợi một chút rồi gửi lại nhé!'],
+  ]
+  for (const [action, message] of rules) {
+    const { data, error } = await sb.rpc('rate_limit_hit', { p_action: action })
+    if (error) {
+      console.error('rate_limit_hit lỗi:', error.message)
+      return null
+    }
+    if (data === false) return message
+  }
+  return null
 }
 
 function buildPrompt(args: {
@@ -324,9 +329,6 @@ QUY TẮC:
 `
 }
 
-// ============================================================
-//  HANDLER CHÍNH
-// ============================================================
 serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS_HEADERS })
 
@@ -340,17 +342,28 @@ serve(async (req) => {
       { global: { headers: { Authorization: authHeader } } },
     )
 
-    const body = await req.json()
+    const declared = Number(req.headers.get('content-length') ?? 0)
+    if (declared > MAX_BODY_BYTES) return jsonResponse({ error: 'Payload too large' }, 413)
+
+    const { data: { user }, error: authErr } = await sb.auth.getUser()
+    if (!user || authErr) return jsonResponse({ error: 'Unauthorized' }, 401)
+
+    const raw = await req.text()
+    if (raw.length > MAX_BODY_BYTES) return jsonResponse({ error: 'Payload too large' }, 413)
+    let body: any
+    try { body = JSON.parse(raw) } catch { return jsonResponse({ error: 'Bad request' }, 400) }
+
     const message = String(body?.message ?? '').trim().slice(0, 500)
     if (!message) {
       return jsonResponse({ ai_response: 'Bạn muốn hỏi hoặc đổi món gì nhỉ?', new_meal_plan: null })
     }
     const day = /^\d{4}-\d{2}-\d{2}$/.test(String(body?.date ?? '')) ? String(body.date) : vnToday()
 
-    const { data: { user }, error: authErr } = await sb.auth.getUser()
-    if (!user || authErr) throw new Error('Chưa đăng nhập')
+    const limitedMessage = await aiRateLimitMessage(sb)
+    if (limitedMessage) {
+      return jsonResponse({ ai_response: limitedMessage, new_meal_plan: null, rate_limited: true })
+    }
 
-    // ---------- 1. Đọc dữ liệu người dùng (song song) ----------
     const [profileRes, settingsRes, chatRes, planRes, logsRes] = await Promise.all([
       sb.from('profiles').select('*').eq('id', user.id).maybeSingle(),
       sb.from('user_settings').select('calorie_target').eq('user_id', user.id).maybeSingle(),
@@ -366,7 +379,6 @@ serve(async (req) => {
     const profile: any = profileRes.data
     const targetCalories = calcCalories(profile, settingsRes.data)
 
-    // Lịch sử chat (bỏ tin nhắn hiện tại vì app đã lưu nó trước khi gọi hàm này)
     let chatRows: any[] = (chatRes.data ?? []).reverse()
     const last = chatRows[chatRows.length - 1]
     if (last && last.sender === 'user' && last.content === message) chatRows = chatRows.slice(0, -1)
@@ -374,7 +386,6 @@ serve(async (req) => {
       ? chatRows.map((m) => `${m.sender === 'user' ? 'Khách hàng' : 'Chuyên gia'}: ${m.content}`).join('\n')
       : 'Chưa có trò chuyện nào.'
 
-    // Món đã ăn / yêu thích
     let likedFoods = 'Chưa có dữ liệu.'
     const foodIds = [...new Set((logsRes.data ?? []).map((l: any) => l.food_id))]
     if (foodIds.length > 0) {
@@ -383,7 +394,6 @@ serve(async (req) => {
       if (list.length > 0) likedFoods = list.join(', ')
     }
 
-    // Thực đơn hôm nay (ưu tiên dữ liệu trong DB, dự phòng bằng dữ liệu app gửi lên)
     const planRow: any = planRes.data?.[0] ?? null
     const clientPlan = body?.current_plan ?? {}
     const plan: Record<Meal, any> = {
@@ -392,7 +402,6 @@ serve(async (req) => {
       dinner: planRow?.dinner ?? clientPlan.dinner ?? null,
     }
 
-    // ---------- 2. Hỏi AI ----------
     const aiData = await callGemini(buildPrompt({
       profile, targetCalories, plan, likedFoods, history, message,
     }))
@@ -408,12 +417,10 @@ serve(async (req) => {
       return jsonResponse({ ai_response: aiReply, new_meal_plan: null })
     }
 
-    // ---------- 3. Chọn món từ DB ----------
     const filters = buildProfileFilters(profile)
     const excludeWords = [...new Set([...filters.words, ...cleanWords(aiData?.exclude)])]
     const includeWords = cleanWords(aiData?.include).slice(0, 4)
 
-    // Không chọn trùng món với các bữa đang có trong thực đơn
     const usedIds = new Set<number>()
     for (const m of MEALS) if (plan[m]?.id) usedIds.add(plan[m].id)
 
@@ -440,7 +447,6 @@ serve(async (req) => {
       }
     }
 
-    // ---------- 4. Lưu thực đơn ----------
     if (changed.length > 0) {
       const payload = { breakfast: newPlan.breakfast, lunch: newPlan.lunch, dinner: newPlan.dinner }
       if (planRow) {
@@ -450,7 +456,6 @@ serve(async (req) => {
       }
     }
 
-    // ---------- 5. Ghép câu trả lời ----------
     if (changed.length > 0) {
       const lines = changed.map((m) => {
         const f = newPlan[m]
